@@ -5,19 +5,21 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 )
 
 type Status string
 
 const (
 	Pending    Status = "Pending"
+	Queued     Status = "Queued"
 	Processing Status = "Processing"
 	Completed  Status = "Completed"
 )
 
 var (
 	ErrNotFound     = errors.New("task not found")
-	ErrInvalidState = errors.New("task must be pending to process")
+	ErrInvalidState = errors.New("task must be pending")
 )
 
 // All money amounts are whole KZT, so calculations do not use floating point.
@@ -57,10 +59,11 @@ type BudgetResult struct {
 }
 
 type Task struct {
-	ID     int
-	Input  BudgetInput
-	Status Status
-	Result BudgetResult // Meaningful only when Status is Completed.
+	ID        int
+	Input     BudgetInput
+	Status    Status
+	Result    BudgetResult // Meaningful only when Status is Completed.
+	LastError string       // Processing failure, retained until a retry.
 }
 
 // Processor separates budget calculation from task storage and lifecycle.
@@ -94,6 +97,10 @@ func (BudgetCalculator) Calculate(input BudgetInput) (BudgetResult, error) {
 }
 
 type TaskService struct {
+	mu        sync.RWMutex
+	queue     chan int
+	stopped   bool
+	active    sync.WaitGroup
 	tasks     map[int]Task
 	nextID    int
 	processor Processor
@@ -111,6 +118,8 @@ func (service *TaskService) Create(input BudgetInput) (Task, error) {
 	if err := input.Validate(); err != nil {
 		return Task{}, err
 	}
+	service.mu.Lock()
+	defer service.mu.Unlock()
 	task := Task{ID: service.nextID, Input: input, Status: Pending}
 	service.tasks[task.ID] = task
 	service.nextID++
@@ -119,32 +128,16 @@ func (service *TaskService) Create(input BudgetInput) (Task, error) {
 
 // Return a value copy: callers cannot change a task stored in the map.
 func (service *TaskService) Get(id int) (Task, error) {
+	service.mu.RLock()
+	defer service.mu.RUnlock()
+	return service.lookup(id)
+}
+
+// lookup requires the caller to hold a read or write lock.
+func (service *TaskService) lookup(id int) (Task, error) {
 	task, ok := service.tasks[id]
 	if !ok {
 		return Task{}, fmt.Errorf("%w: %d", ErrNotFound, id)
 	}
-	return task, nil
-}
-
-func (service *TaskService) Process(id int) (Task, error) {
-	task, err := service.Get(id)
-	if err != nil {
-		return Task{}, err
-	}
-	if task.Status != Pending {
-		return Task{}, ErrInvalidState
-	}
-	task.Status = Processing
-	service.tasks[id] = task
-	result, err := service.processor.Calculate(task.Input)
-	if err != nil {
-		// A failed attempt returns to Pending and may be retried.
-		task.Status = Pending
-		service.tasks[id] = task
-		return Task{}, err
-	}
-	task.Result = result
-	task.Status = Completed
-	service.tasks[id] = task
 	return task, nil
 }
