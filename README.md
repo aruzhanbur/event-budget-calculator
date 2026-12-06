@@ -1,50 +1,105 @@
-# Event Budget Calculator · SIS Checkpoint 2
+# Event Budget Calculator · SIS Checkpoint 3
 
-A Go application that estimates an event's revenue, total costs, profit or loss, and break-even ticket count. All amounts are whole KZT. The Checkpoint 1 budget formulas, validation, unique task IDs, and in-memory task storage are used in Checkpoint 2.
+A Go service that estimates event revenue, costs, profit or loss, and the number of tickets needed to break even. All amounts are whole KZT. Checkpoint 3 adds an HTTP API, cancellable processing, and coordinated shutdown to the existing in-memory task service and bounded worker pool.
 
-## Run
+## Build and run
 
-Use Go 1.27 or newer, as specified by the existing module. The race detector also needs CGO enabled and a supported C compiler.
+Use Go 1.22 or newer. The application uses only the Go standard library.
 
 ```sh
-go run .
+go build -o event-budget-calculator .
+./event-budget-calculator
+```
+
+For development, run `go run .`. The default address is `127.0.0.1:8080`. Change it with `go run . -addr 127.0.0.1:8081`.
+
+## HTTP API
+
+### POST /tasks
+
+Submit a new event budget. Send one JSON object with an event name and nonnegative integer values. The task is queued asynchronously.
+
+```sh
+curl -i http://127.0.0.1:8080/tasks \
+  -H 'Content-Type: application/json' \
+  -d '{"event_name":"Student Party","guests":100,"ticket_price":5000,"fixed_costs":200000,"cost_per_guest":1000}'
+```
+
+Example HTTP `202 Accepted` response, with header `Location: /tasks/1`:
+
+```json
+{"id":1,"status":"Queued"}
+```
+
+The response is a snapshot taken at acceptance. A worker may advance the task before the client sends its next request.
+
+### GET /tasks/{id}
+
+```sh
+curl -i http://127.0.0.1:8080/tasks/1
+```
+
+Example HTTP `200 OK` response after the task completes:
+
+```json
+{
+  "id": 1,
+  "status": "Completed",
+  "result": {
+    "revenue": 500000,
+    "total_costs": 300000,
+    "profit": 200000,
+    "break_even_tickets": 50,
+    "break_even_possible": true
+  }
+}
+```
+
+Use the same GET endpoint to check again if a task is queued or processing. The result is included only for a completed task. If processing fails, the response includes `last_error` and a `Pending` status. The service API can explicitly resubmit a pending task while the pool is running. The HTTP API creates a new task for each accepted POST.
+
+| Status | Meaning |
+| --- | --- |
+| `400 Bad Request` | Malformed JSON, unknown fields, invalid budget, or invalid task ID |
+| `404 Not Found` | The task ID does not exist |
+| `405 Method Not Allowed` | Unsupported method for a registered path |
+| `408 Request Timeout` | Submission context expired or was canceled before acceptance, if a response can still be delivered |
+| `413 Content Too Large` | Request body exceeds 16 KiB |
+| `503 Service Unavailable` | Queue full or pool unavailable |
+
+Endpoint errors contain a JSON `error` message. A rejected POST creates no stored task. For example, a full queue responds with `{"error":"task queue is full"}`. A client can retry the POST when space becomes available.
+
+## Worker pool and task lifecycle
+
+The HTTP handler validates the input and uses `CreateAndSubmit` to assign an ID, enqueue it and store the accepted task under the same write lock. Two worker goroutines share a buffered channel with three waiting slots. Each worker reads a task ID, marks the task `Processing`, calculates outside the lock, and takes the lock again to store the outcome. The mutex also protects concurrent reads and prevents sends racing with channel closure. Task data is stored in memory for the life of the process.
+
+The service retains the earlier `Create`, `Get`, `Submit` and synchronous `Process` methods. With the earlier `Create` and `Submit` workflow, a full queue keeps the existing task `Pending`. The HTTP handler uses the atomic operation so it can report a rejected request without leaving a task behind. Neither HTTP endpoint calls `Process`.
+
+## Cancellation and deadlines
+
+- HTTP submission checks the request context and a two-second admission deadline before committing the task to the queue. The HTTP server also bounds request reads with its read timeout.
+- After acceptance, work belongs to the service. A client disconnect or the end of the request does not cancel the accepted task.
+- Each calculation receives its own five-second deadline from when it starts. Processors cooperate with cancellation by returning when their context ends. The service checks the context before storing success. An interrupted calculation returns the task to `Pending` with an error and without a result.
+- No separate goroutine is spawned per calculation to enforce its timeout.
+
+## Graceful shutdown
+
+Press Ctrl+C or send SIGTERM. The service first stops accepting new work and closes the queue under the same lock used for submissions. The HTTP server stops taking new connections and waits for active requests while the workers drain accepted tasks. Each worker exits after the queue is drained. The application waits for the HTTP serving loop and tracks workers and active synchronous calls.
+
+The two components share a ten-second shutdown deadline. On timeout, the application closes remaining HTTP connections, cancels the worker context if work is still active, and logs the shutdown error with a nonzero exit status. Accepted tasks may remain unfinished when the deadline expires.
+
+## Tests
+
+```sh
 gofmt -l .
 go vet ./...
-go build ./...
 go test ./...
 go test -race ./...
 ```
 
-The demo submits two budgets. Student Party earns 500,000 KZT in revenue, costs 300,000 KZT, and makes 200,000 KZT in profit. It needs 50 tickets to break even. Small Concert earns 150,000 KZT, costs 250,000 KZT, and loses 100,000 KZT. It needs 100 tickets to break even. The demo prints results by submitted ID after shutdown. Workers may finish in either order.
+`gofmt -l .` should print nothing. The race detector requires CGO and a supported C toolchain. Previous checkpoint tests cover budget calculations, input validation, and the worker pool. Integration tests cover HTTP validation and responses, asynchronous execution, concurrent clients, full queues, request cancellation, calculation timeout, and graceful and timed-out shutdown. Channel barriers coordinate concurrent test scenarios.
 
-## Create and submit a task
+To demonstrate a full queue with both workers occupied:
 
-1. Construct a service with `NewTaskService()` and call `Start(2, 3)` to start two workers with a queue that can hold three waiting task IDs. The first argument controls worker count and must be at least two. The capacity must be positive.
-2. Call `Create(input)` to validate and store a new task as `Pending`. Its ID identifies the budget and its result.
-3. Call `Submit(task.ID)` to enqueue an existing task. A successful call acknowledges acceptance. Use `Get(task.ID)` any time to read a snapshot.
-4. Call `Shutdown()` when finished submitting. All accepted tasks finish before it returns. Read the final results with `Get`.
-
-A full queue returns `ErrQueueFull` immediately. The task stays `Pending` and can be submitted again when space is available. A missing task returns `ErrNotFound` while the pool is accepting submissions. Submission before startup returns `ErrPoolNotStarted`. Once shutdown begins, submission returns `ErrPoolStopped`.
-
-## Task lifecycle
-
-| State | Meaning |
-| --- | --- |
-| `Pending` | The task can be submitted. |
-| `Queued` | The task was accepted and is awaiting a worker. |
-| `Processing` | A worker is calculating the task's budget. |
-| `Completed` | The result is stored and the task cannot be submitted again. |
-
-The asynchronous path progresses from `Pending` to `Queued`, then `Processing`, then `Completed`. Only `Pending` tasks are eligible for submission. A calculation error returns the task to `Pending` with a message in `LastError`. Another accepted attempt clears `LastError`. The synchronous `Process` method is retained for Checkpoint 1 callers and tests. It claims a pending task directly and shares the calculation and result storage code. The demo uses the worker pool through `Submit`.
-
-## Workers, shared state, and shutdown
-
-A buffered `chan int` stores task IDs. Each worker loops over that same channel, performs one calculation at a time, and returns to the channel for another task. Queue capacity counts waiting tasks. A worker takes an ID out of the channel when it receives it.
-
-An `RWMutex` protects the map, next ID, queue lifecycle, and task transitions. `Get` takes a read lock and returns a copy of the task. `Create`, `Submit`, and worker updates take the write lock. `Submit` checks the status, sends the ID with a nonblocking `select`, and marks the task `Queued` inside the same critical section. A worker takes that lock before marking the task `Processing`. This prevents duplicate submission and stops the worker from updating the task before the queued state is recorded. Calculations run outside the lock, so workers can overlap and callers can still retrieve tasks.
-
-`Shutdown` acquires the same write lock as `Submit`, marks the service stopped, and closes the channel once. The workers continue consuming its buffered IDs and exit when the channel is empty. Shutdown releases the lock before waiting on the `WaitGroup` so workers can store results and call `Done`. The group also tracks any synchronous calculation accepted before shutdown. Repeated calls to `Shutdown` are safe.
-
-## Tests
-
-`budget_test.go` contains the original Checkpoint 1 tests. `pool_test.go` verifies pool startup, asynchronous submission, overlapping work, bounded capacity, state transitions, results, duplicate and invalid submissions, concurrent map access, and orderly shutdown. The overlap test uses channels to hold two calculations open at once. The timeouts only bound how long a failed check may wait.
+```sh
+go test -v -run '^TestHTTPAsyncAndQueueFull$' .
+```

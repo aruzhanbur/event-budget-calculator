@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"testing"
@@ -12,10 +13,18 @@ type gatedCalculator struct {
 	release <-chan struct{}
 }
 
-func (p gatedCalculator) Calculate(input BudgetInput) (BudgetResult, error) {
-	p.entered <- input.EventName
-	<-p.release
-	return (BudgetCalculator{}).Calculate(input)
+func (p gatedCalculator) CalculateContext(ctx context.Context, input BudgetInput) (BudgetResult, error) {
+	select {
+	case p.entered <- input.EventName:
+	case <-ctx.Done():
+		return BudgetResult{}, ctx.Err()
+	}
+	select {
+	case <-p.release:
+	case <-ctx.Done():
+		return BudgetResult{}, ctx.Err()
+	}
+	return (BudgetCalculator{}).CalculateContext(ctx, input)
 }
 
 func checkSubmit(t *testing.T, service *TaskService, id int, want error) {
@@ -201,7 +210,7 @@ func TestConcurrentTaskAccessAndShutdown(t *testing.T) {
 
 type failingCalculator struct{}
 
-func (failingCalculator) Calculate(BudgetInput) (BudgetResult, error) {
+func (failingCalculator) CalculateContext(context.Context, BudgetInput) (BudgetResult, error) {
 	return BudgetResult{}, errors.New("calculation failed")
 }
 

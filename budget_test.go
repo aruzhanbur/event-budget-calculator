@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"math"
 	"testing"
@@ -162,7 +163,7 @@ type observingProcessor struct {
 	fail    bool
 }
 
-func (p observingProcessor) Calculate(input BudgetInput) (BudgetResult, error) {
+func (p observingProcessor) CalculateContext(ctx context.Context, input BudgetInput) (BudgetResult, error) {
 	task, err := p.service.Get(p.id)
 	if err != nil || task.Status != Processing {
 		p.t.Fatalf("expected Processing during calculation; got %+v, %v", task, err)
@@ -173,7 +174,7 @@ func (p observingProcessor) Calculate(input BudgetInput) (BudgetResult, error) {
 	if p.fail {
 		return BudgetResult{}, errors.New("calculation failed")
 	}
-	return (BudgetCalculator{}).Calculate(input)
+	return (BudgetCalculator{}).CalculateContext(ctx, input)
 }
 
 func TestProcessingLifecycle(t *testing.T) {

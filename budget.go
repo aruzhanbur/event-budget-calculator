@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
 	"strings"
 	"sync"
+	"time"
 )
 
 type Status string
@@ -51,11 +53,11 @@ func (input BudgetInput) Validate() error {
 }
 
 type BudgetResult struct {
-	Revenue           int64
-	TotalCosts        int64
-	Profit            int64
-	BreakEvenTickets  int64
-	BreakEvenPossible bool
+	Revenue           int64 `json:"revenue"`
+	TotalCosts        int64 `json:"total_costs"`
+	Profit            int64 `json:"profit"`
+	BreakEvenTickets  int64 `json:"break_even_tickets"`
+	BreakEvenPossible bool  `json:"break_even_possible"`
 }
 
 type Task struct {
@@ -68,12 +70,19 @@ type Task struct {
 
 // Processor separates budget calculation from task storage and lifecycle.
 type Processor interface {
-	Calculate(BudgetInput) (BudgetResult, error)
+	CalculateContext(context.Context, BudgetInput) (BudgetResult, error)
 }
 
 type BudgetCalculator struct{}
 
-func (BudgetCalculator) Calculate(input BudgetInput) (BudgetResult, error) {
+func (calculator BudgetCalculator) Calculate(input BudgetInput) (BudgetResult, error) {
+	return calculator.CalculateContext(context.Background(), input)
+}
+
+func (BudgetCalculator) CalculateContext(ctx context.Context, input BudgetInput) (BudgetResult, error) {
+	if err := ctx.Err(); err != nil {
+		return BudgetResult{}, err
+	}
 	if err := input.Validate(); err != nil {
 		return BudgetResult{}, err
 	}
@@ -97,20 +106,29 @@ func (BudgetCalculator) Calculate(input BudgetInput) (BudgetResult, error) {
 }
 
 type TaskService struct {
-	mu        sync.RWMutex
-	queue     chan int
-	stopped   bool
-	active    sync.WaitGroup
-	tasks     map[int]Task
-	nextID    int
-	processor Processor
+	mu          sync.RWMutex
+	queue       chan int
+	stopped     bool
+	active      sync.WaitGroup
+	tasks       map[int]Task
+	nextID      int
+	processor   Processor
+	workContext context.Context
+	cancelWork  context.CancelFunc
+	taskTimeout time.Duration
+	drained     chan struct{}
 }
 
 func NewTaskService() *TaskService {
+	workContext, cancelWork := context.WithCancel(context.Background())
 	return &TaskService{
-		tasks:     make(map[int]Task),
-		nextID:    1,
-		processor: BudgetCalculator{},
+		tasks:       make(map[int]Task),
+		nextID:      1,
+		processor:   BudgetCalculator{},
+		workContext: workContext,
+		cancelWork:  cancelWork,
+		taskTimeout: 5 * time.Second,
+		drained:     make(chan struct{}),
 	}
 }
 
